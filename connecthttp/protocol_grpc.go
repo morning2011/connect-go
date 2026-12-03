@@ -199,6 +199,19 @@ func (g *grpcHandler) NewConn(
 		info.ResponseEncoding = responseCompression
 		sendStats, receiveStats = &info.SendStats, &info.ReceiveStats
 	}
+	// Per-message read/write deadlines. The manager is nil unless the user
+	// configured a deadline option, so the default path stays allocation-free.
+	deadlines := newDeadlineManager(responseWriter, request, g.ReadDeadline, g.WriteDeadline)
+	var requestBody io.ReadCloser = serverRequestBody{request}
+	var responseSender messageSender = writeSender{writer: responseWriter}
+	if deadlines != nil {
+		if g.ReadDeadline != nil {
+			requestBody = deadlineReader{manager: deadlines, reader: requestBody}
+		}
+		if g.WriteDeadline != nil {
+			responseSender = writeSender{writer: deadlineWriter{manager: deadlines, writer: responseWriter}}
+		}
+	}
 	conn := wrapHandlerConnWithCodedErrors(&grpcHandlerConn{
 		spec: g.spec,
 		peer: peer{
@@ -210,7 +223,7 @@ func (g *grpcHandler) NewConn(
 		marshaler: grpcMarshaler{
 			envelopeWriter: envelopeWriter{
 				ctx:              ctx,
-				sender:           writeSender{writer: responseWriter},
+				sender:           responseSender,
 				compressionPool:  g.CompressionPools.Get(responseCompression),
 				codec:            codec,
 				compressMinBytes: g.CompressMinBytes,
@@ -225,7 +238,7 @@ func (g *grpcHandler) NewConn(
 		unmarshaler: grpcUnmarshaler{
 			envelopeReader: envelopeReader{
 				ctx:             ctx,
-				reader:          serverRequestBody{request},
+				reader:          requestBody,
 				codec:           codec,
 				compressionPool: g.CompressionPools.Get(requestCompression),
 				readMaxBytes:    g.ReadMaxBytes,

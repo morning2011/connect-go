@@ -131,6 +131,8 @@ type handlerConfig struct {
 	ReadMaxBytes                 int
 	SendMaxBytes                 int
 	StreamType                   connect.StreamType
+	ReadDeadline                 ReadDeadlineFunc
+	WriteDeadline                WriteDeadlineFunc
 }
 
 func (c *handlerConfig) newSpec() connect.Spec {
@@ -161,6 +163,8 @@ func (c *handlerConfig) newProtocolHandlers() []protocolHandler {
 			SendMaxBytes:                 c.SendMaxBytes,
 			RequireConnectProtocolHeader: c.RequireConnectProtocolHeader,
 			IdempotencyLevel:             c.IdempotencyLevel,
+			ReadDeadline:                 c.ReadDeadline,
+			WriteDeadline:                c.WriteDeadline,
 		}))
 	}
 	return handlers

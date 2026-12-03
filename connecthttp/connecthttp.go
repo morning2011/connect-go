@@ -444,6 +444,8 @@ type options struct {
 
 	// Server-only ([NewTransport] ignores these).
 	requireConnectProtocolHeader bool
+	readDeadline                 ReadDeadlineFunc
+	writeDeadline                WriteDeadlineFunc
 
 	// conditional holds per-procedure option functions registered with
 	// WithConditionalOptions. They are evaluated against each spec by forSpec.

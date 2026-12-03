@@ -15,7 +15,9 @@
 package connecthttp
 
 import (
+	"net/http"
 	"slices"
+	"time"
 
 	"connectrpc.com/connect/v2"
 )
@@ -215,6 +217,54 @@ func WithConditionalOptions(conditional func(spec connect.Spec) []Option) Option
 	return conditionalOption{conditional: conditional}
 }
 
+// WithReadDeadline configures a per-message read deadline for handler requests.
+// The function is called before every read of a request message and its result
+// renews the read deadline for that message, so long-lived streaming RPCs are
+// not constrained by a single request-wide timeout while a slow or stalled
+// client is detected on the first message it fails to send in time.
+//
+// The function may inspect the in-flight [http.Request], including the
+// procedure and headers, to return a different deadline per request. Returning
+// zero disables the per-message read deadline for that read. The deadline is
+// always capped by the request context's deadline, so client-negotiated
+// timeouts (Connect-Timeout-Ms or Grpc-Timeout) remain authoritative.
+//
+// Deadlines are applied with [http.ResponseController], which works over both
+// HTTP/1.1 and HTTP/2 and transparently unwraps ResponseWriter wrappers that
+// provide an Unwrap method. If no ResponseWriter in the chain supports dynamic
+// deadlines, the option is ignored and the RPC proceeds without per-message
+// deadlines rather than failing.
+//
+// This option only affects handlers created by [Mount]; [NewTransport] ignores
+// it.
+func WithReadDeadline(deadline func(*http.Request) time.Duration) Option {
+	return readDeadlineOption(deadline)
+}
+
+// WithWriteDeadline configures a per-message write deadline for handler
+// responses. The function is called before every write of a response message
+// and its result renews the write deadline for that message, so a slow client
+// that stops reading cannot tie up a handler indefinitely, even on a
+// long-lived streaming RPC that sends messages periodically.
+//
+// The function may inspect the in-flight [http.Request], including the
+// procedure and headers, to return a different deadline per request. Returning
+// zero disables the per-message write deadline for that write. The deadline is
+// always capped by the request context's deadline, so client-negotiated
+// timeouts remain authoritative.
+//
+// Deadlines are applied with [http.ResponseController], which works over both
+// HTTP/1.1 and HTTP/2 and transparently unwraps ResponseWriter wrappers that
+// provide an Unwrap method. If no ResponseWriter in the chain supports dynamic
+// deadlines, the option is ignored and the RPC proceeds without per-message
+// deadlines rather than failing.
+//
+// This option only affects handlers created by [Mount]; [NewTransport] ignores
+// it.
+func WithWriteDeadline(deadline func(*http.Request) time.Duration) Option {
+	return writeDeadlineOption(deadline)
+}
+
 type protocolOption struct{ name string }
 
 // apply sets the client's outgoing protocol. A client speaks exactly one
@@ -283,3 +333,11 @@ func (o conditionalOption) apply(opts *options) {
 	}
 	opts.conditional = append(opts.conditional, o.conditional)
 }
+
+type readDeadlineOption func(*http.Request) time.Duration
+
+func (o readDeadlineOption) apply(opts *options) { opts.readDeadline = ReadDeadlineFunc(o) }
+
+type writeDeadlineOption func(*http.Request) time.Duration
+
+func (o writeDeadlineOption) apply(opts *options) { opts.writeDeadline = WriteDeadlineFunc(o) }

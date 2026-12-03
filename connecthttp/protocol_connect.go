@@ -215,6 +215,19 @@ func (h *connectHandler) NewConn(
 		)
 	}
 
+	// Per-message read/write deadlines. The manager is nil unless the user
+	// configured a deadline option, so the default path stays allocation-free.
+	// GET requests carry no request body, so only the response writer is
+	// wrapped in that case.
+	deadlines := newDeadlineManager(responseWriter, request, h.ReadDeadline, h.WriteDeadline)
+	if deadlines != nil && h.ReadDeadline != nil && request.Method != http.MethodGet {
+		requestBody = deadlineReader{manager: deadlines, reader: requestBody}
+	}
+	var responseSender messageSender = writeSender{writer: responseWriter}
+	if deadlines != nil && h.WriteDeadline != nil {
+		responseSender = writeSender{writer: deadlineWriter{manager: deadlines, writer: responseWriter}}
+	}
+
 	codec := h.Codecs.Get(codecName)
 	// The codec can be nil in the GET request case; that's okay: when failed
 	// is non-nil, codec is never used.
@@ -265,7 +278,7 @@ func (h *connectHandler) NewConn(
 			responseWriter: responseWriter,
 			marshaler: connectUnaryMarshaler{
 				ctx:              ctx,
-				sender:           writeSender{writer: responseWriter},
+				sender:           responseSender,
 				codec:            codec,
 				compressMinBytes: h.CompressMinBytes,
 				compressionName:  responseCompression,
@@ -293,7 +306,7 @@ func (h *connectHandler) NewConn(
 			marshaler: connectStreamingMarshaler{
 				envelopeWriter: envelopeWriter{
 					ctx:              ctx,
-					sender:           writeSender{responseWriter},
+					sender:           responseSender,
 					codec:            codec,
 					compressMinBytes: h.CompressMinBytes,
 					compressionPool:  h.CompressionPools.Get(responseCompression),

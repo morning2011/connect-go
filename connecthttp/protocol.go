@@ -79,6 +79,8 @@ type protocolHandlerParams struct {
 	SendMaxBytes                 int
 	RequireConnectProtocolHeader bool
 	IdempotencyLevel             connect.IdempotencyLevel
+	ReadDeadline                 ReadDeadlineFunc
+	WriteDeadline                WriteDeadlineFunc
 }
 
 // Handler is the server side of a protocol. HTTP handlers typically support

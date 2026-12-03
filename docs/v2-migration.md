@@ -828,6 +828,16 @@ func TestPingService(t *testing.T) {
 This is not a required migration step, but in-process tests are faster and
 less flaky than tests over a loopback listener.
 
+The default transport copies messages directly and skips serialization. To
+exercise the same codec, size-limit, compression, and statistics rules as the
+HTTP transport in an in-process test, enable the encoded boundary with
+`connectinprocess.WithEncoding()` (options such as `WithReadMaxBytes` and
+`WithSendGzip` configure it):
+
+```go
+client := connect.NewClient(connectinprocess.New(server, connectinprocess.WithEncoding()))
+```
+
 ## Getting help
 
 If your migration hits a case not covered here, or the tool produces a result

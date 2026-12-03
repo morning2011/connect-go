@@ -106,6 +106,12 @@ func (p *streamPair) flushHeaders() {
 
 // send waits for the receiver to post a dst and copies msg into it. It
 // returns io.EOF once the pipe has closed.
+//
+// On the default direct-copy path the CopyFunc result is stashed in the pipe
+// and delivered to the receiver. On the encoded path the sender serializes
+// msg into an envelope frame; a sender-side encoding or send-limit failure is
+// returned to the caller of Send (as the HTTP transport does), while a
+// successfully encoded frame is decoded by the waiting receiver.
 func (p *streamPair) send(slot *pipe, msg any) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -123,6 +129,9 @@ func (p *streamPair) send(slot *pipe, msg any) error {
 	}
 	dst := slot.dst
 	slot.dst = nil
+	if p.t.wire != nil {
+		return p.sendWireLocked(slot, msg)
+	}
 	// Wake the receiver even if the copy panics. The receiver then fails
 	// instead of using a partial copy.
 	copied := false
@@ -138,9 +147,62 @@ func (p *streamPair) send(slot *pipe, msg any) error {
 	return nil
 }
 
+// sendWireLocked encodes msg into the pipe's envelope frame. The caller must
+// hold p.mu. Encoding failures are both returned to the sender and stashed
+// for the parked receiver so neither side blocks forever.
+func (p *streamPair) sendWireLocked(slot *pipe, msg any) error {
+	var frame []byte
+	var stats connect.MessageStats
+	var encodeErr *connect.Error
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				encodeErr = connect.Errorf(connect.CodeInternal, "connectinprocess: encode panicked: %v", r)
+			}
+		}()
+		frame, stats, encodeErr = p.t.wire.encodeFrame(p.ctx, msg)
+	}()
+	if encodeErr != nil {
+		slot.frame = nil
+		slot.err = encodeErr
+		slot.filled = true
+		slot.cond.Broadcast()
+		return encodeErr
+	}
+	if info := p.senderInfo(slot.dir); info != nil {
+		info.SendStats = stats
+	}
+	slot.frame = frame
+	slot.err = nil
+	slot.filled = true
+	slot.cond.Broadcast()
+	return nil
+}
+
+// senderInfo returns the CallInfo that owns the sender-side statistics for
+// dir: the client CallInfo for requests and the server CallInfo for responses.
+func (p *streamPair) senderInfo(dir wireDir) *connect.CallInfo {
+	if dir == wireRequest {
+		return p.clientInfo
+	}
+	return &p.serverInfo
+}
+
+// receiverInfo returns the CallInfo that owns the receiver-side statistics
+// for dir: the server CallInfo for requests and the client CallInfo for
+// responses.
+func (p *streamPair) receiverInfo(dir wireDir) *connect.CallInfo {
+	if dir == wireRequest {
+		return &p.serverInfo
+	}
+	return p.clientInfo
+}
+
 // receive posts dst and waits for a sender to fill it. It reports whether
 // dst was filled. Otherwise err is the context error or io.EOF once the pipe
-// has closed.
+// has closed. In the encoded path the sender delivers an envelope frame and
+// the receiver decodes it into dst here, applying the read limits and
+// recording ReceiveStats.
 func (p *streamPair) receive(slot *pipe, dst any) (filled bool, err error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -149,6 +211,21 @@ func (p *streamPair) receive(slot *pipe, dst any) (filled bool, err error) {
 	for {
 		if slot.filled {
 			slot.filled = false
+			frame := slot.frame
+			slot.frame = nil
+			if frame != nil {
+				stats, decodeErr := p.t.wire.decodeFrame(p.ctx, frame, dst)
+				if info := p.receiverInfo(slot.dir); info != nil {
+					info.ReceiveStats = stats
+				}
+				// Return through an explicit nil check: decodeErr is a typed
+				// *connect.Error, and returning a nil pointer as error would
+				// produce a non-nil interface holding a nil error.
+				if decodeErr != nil {
+					return true, decodeErr
+				}
+				return true, nil
+			}
 			return true, slot.err
 		}
 		if err := p.ctx.Err(); err != nil {
@@ -167,10 +244,12 @@ func (p *streamPair) receive(slot *pipe, dst any) (filled bool, err error) {
 // and one receiver at a time, so a single slot is enough.
 type pipe struct {
 	cond   sync.Cond
-	dst    any   // posted by a waiting Receive
-	filled bool  // set once Send has copied into dst
-	err    error // the copy result
-	closed bool  // no more messages
+	dst    any    // posted by a waiting Receive
+	filled bool   // set once Send has delivered the message
+	err    error  // the copy result (direct-copy path) or sender-side failure
+	closed bool   // no more messages
+	frame  []byte // encoded envelope in the encoded path
+	dir    wireDir
 }
 
 // close ends the pipe and wakes both sides. The caller must hold mu.
@@ -198,8 +277,24 @@ func newClientStream(ctx context.Context, t *transport, spec connect.Spec) *clie
 	stream.server.p = &stream.streamPair
 	stream.request.cond.L = &stream.mu
 	stream.response.cond.L = &stream.mu
+	stream.request.dir = wireRequest
+	stream.response.dir = wireResponse
 	if stream.clientInfo != nil {
 		stream.clientInfo.Spec = spec
+	}
+	if t.wire != nil {
+		// Report the same protocol/codec/encoding metadata an HTTP transport
+		// would populate, so callers and handlers observe the wire boundary.
+		if stream.clientInfo != nil {
+			stream.clientInfo.Protocol = connect.ProtocolNameConnect
+			stream.clientInfo.Codec = t.wire.sendCodecName
+			stream.clientInfo.RequestEncoding = t.wire.encodingName()
+			stream.clientInfo.ResponseEncoding = t.wire.encodingName()
+		}
+		stream.serverInfo.Protocol = connect.ProtocolNameConnect
+		stream.serverInfo.Codec = t.wire.sendCodecName
+		stream.serverInfo.RequestEncoding = t.wire.encodingName()
+		stream.serverInfo.ResponseEncoding = t.wire.encodingName()
 	}
 	return stream
 }

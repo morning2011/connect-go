@@ -405,6 +405,18 @@ func New(handler *connect.Server, opts ...Option) connect.Transport
 
 The default message-transfer strategy is `ProtoCopy`, a safe deep copy that runs `proto.Reset` followed by `proto.Merge`, so the client and server never share message state. Callers that want a different trade-off can replace it with `WithCopyFunc`.
 
+Because the default path never serializes messages, protocol semantics that only exist on the HTTP boundary — codec encoding and decoding, the per-message size limits, compression, and the `CallInfo` byte statistics — are invisible to tests and replacement transports built on `connectinprocess`. Pass `WithEncoding` to opt into an encoded boundary that applies the same rules as `connecthttp`'s Connect transport: the binary Protobuf and JSON codecs, the 5-byte envelope framing with the compressed flag, the default 4 MiB per-message read limit (and configurable send limit), gzip compression, and `SendStats`/`ReceiveStats` accounting.
+
+```go
+transport := connectinprocess.New(server, connectinprocess.WithEncoding(
+    connectinprocess.WithReadMaxBytes(1 << 20),
+    connectinprocess.WithSendGzip(),
+))
+client := connect.NewClient(transport)
+```
+
+Any wire configuration option (`WithCodecs`, `WithSendCodec`, `WithProtoJSON`, `WithCompressors`, `WithSendCompression`, `WithCompressMinBytes`, `WithReadMaxBytes`, `WithSendMaxBytes`) also enables the encoded path on its own. The default `New(server)` path keeps the zero-copy transfer and the original single-message cardinality checks unchanged, so existing in-process tests pay no encoding cost.
+
 The package is built for testing, where it replaces the loopback listener that v1 forced on stream and interceptor tests ([#13](https://github.com/connectrpc/connect-go/issues/13), [#740](https://github.com/connectrpc/connect-go/issues/740)). It is also suitable for production cases such as delegating a call from one service to another in the same binary.
 
 ### Custom transports

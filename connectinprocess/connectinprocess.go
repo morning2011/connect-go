@@ -16,6 +16,14 @@
 // transport dispatches every RPC directly to a [connect.Server] inside the
 // same process, completely bypassing the network. It is ideal for testing and
 // specific production workloads.
+//
+// By default, messages cross the client/server boundary by a direct deep copy
+// ([ProtoCopy]) with no serialization overhead. Pass [WithEncoding] to opt
+// into an encoded boundary: messages then pass through the same codec,
+// envelope framing, per-message size limits, compression, and
+// [connect.CallInfo] statistics rules as
+// [connectrpc.com/connect/v2/connecthttp]'s HTTP transport, so tests and
+// replacement implementations exercise the real wire semantics.
 package connectinprocess
 
 import (
@@ -43,6 +51,10 @@ type Option interface{ apply(*options) }
 // New returns a [connect.Transport] that dispatches every RPC in-process
 // to the given server. Pass the returned transport into
 // [connect.NewClient] when constructing your generated service clients.
+//
+// Without options, the transport copies messages directly with [ProtoCopy].
+// Pass [WithEncoding] (or any wire configuration option) to encode and
+// decode messages across the boundary using the HTTP transport's rules.
 func New(server *connect.Server, opts ...Option) connect.Transport {
 	resolved := options{copy: ProtoCopy}
 	for _, opt := range opts {
@@ -51,6 +63,7 @@ func New(server *connect.Server, opts ...Option) connect.Transport {
 	return &transport{
 		server: server,
 		copy:   resolved.copy,
+		wire:   resolved.wire,
 	}
 }
 
@@ -80,17 +93,26 @@ func ProtoCopy(dst, src any) error {
 type transport struct {
 	server *connect.Server
 	copy   CopyFunc
+	// wire is nil on the default direct-copy path. When non-nil, messages
+	// cross the pipe through the encoded pipeline in wire.go.
+	wire *wireConfig
 }
 
 func (t *transport) NewClientStream(ctx context.Context, spec connect.Spec) (connect.ClientStream, error) {
 	if t.server == nil {
 		return nil, errors.New("connectinprocess: nil server")
 	}
+	if t.wire != nil {
+		if err := t.wire.validate(); err != nil {
+			return nil, err
+		}
+	}
 	return newClientStream(ctx, t, spec), nil
 }
 
 type options struct {
 	copy CopyFunc
+	wire *wireConfig
 }
 
 type optionFunc func(*options)

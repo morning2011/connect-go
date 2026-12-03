@@ -172,10 +172,13 @@ func (h *connectHandler) NewConn(
 		} else {
 			contentEncoding = getHeaderCanonical(request.Header, connectUnaryHeaderCompression)
 		}
-		acceptEncoding = getHeaderCanonical(request.Header, connectUnaryHeaderAcceptCompression)
+		// Clients may split the accepted encodings across multiple header
+		// lines (see RFC 9110, section 5.2), so merge every line before
+		// negotiating the response encoding.
+		acceptEncoding = getHeaderValuesCanonical(request.Header, connectUnaryHeaderAcceptCompression)
 	} else {
 		contentEncoding = getHeaderCanonical(request.Header, connectStreamingHeaderCompression)
-		acceptEncoding = getHeaderCanonical(request.Header, connectStreamingHeaderAcceptCompression)
+		acceptEncoding = getHeaderValuesCanonical(request.Header, connectStreamingHeaderAcceptCompression)
 	}
 	requestCompression, responseCompression, failed := negotiateCompression(
 		h.CompressionPools,

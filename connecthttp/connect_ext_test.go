@@ -1862,6 +1862,143 @@ func TestClientCompressionPreference(t *testing.T) {
 	assert.Equal(t, info.ResponseEncoding, "deflate")
 }
 
+func TestSplitAcceptEncoding(t *testing.T) {
+	// Per RFC 9110, section 5.2, a client may split the accepted encodings
+	// across multiple header field lines. The handler must merge every line
+	// before negotiating the response encoding rather than reading only the
+	// first one.
+	t.Parallel()
+	mux := http.NewServeMux()
+	srv := connect.NewServer()
+	pingv1connect.RegisterPingServiceHandler(srv, pingServer{})
+	connecthttp.Mount(mux, srv,
+		connecthttp.WithCompressors(connectgzip.New(), deflateCompressor{}),
+	)
+	server := memhttptest.NewServer(t, mux)
+	httpClient := server.Client()
+
+	// "br" is unsupported; gzip lands on the second header line. Before the
+	// fix, the handler only saw "br" and left the response uncompressed.
+	splitAccept := []string{"br", "gzip"}
+
+	pingPayload := func(t *testing.T) []byte {
+		t.Helper()
+		payload, err := proto.Marshal(&pingv1.PingRequest{Text: strings.Repeat("ping", 16)})
+		assert.Nil(t, err)
+		return payload
+	}
+
+	t.Run("unary_post", func(t *testing.T) {
+		t.Parallel()
+		request, err := http.NewRequestWithContext(
+			t.Context(),
+			http.MethodPost,
+			server.URL()+pingv1connect.PingServicePingProcedure,
+			bytes.NewReader(pingPayload(t)),
+		)
+		assert.Nil(t, err)
+		request.Header.Set("Content-Type", "application/proto")
+		request.Header["Accept-Encoding"] = splitAccept
+		response, err := httpClient.Do(request)
+		assert.Nil(t, err)
+		t.Cleanup(func() { assert.Nil(t, response.Body.Close()) })
+		assert.Equal(t, response.StatusCode, http.StatusOK)
+		assert.Equal(t, response.Header.Values("Content-Encoding"), []string{"gzip"})
+	})
+
+	t.Run("get", func(t *testing.T) {
+		t.Parallel()
+		request, err := http.NewRequestWithContext(
+			t.Context(),
+			http.MethodGet,
+			server.URL()+pingv1connect.PingServicePingProcedure+`?encoding=json&message={}`,
+			nil,
+		)
+		assert.Nil(t, err)
+		request.Header["Accept-Encoding"] = splitAccept
+		response, err := httpClient.Do(request)
+		assert.Nil(t, err)
+		t.Cleanup(func() { assert.Nil(t, response.Body.Close()) })
+		assert.Equal(t, response.StatusCode, http.StatusOK)
+		assert.Equal(t, response.Header.Values("Content-Encoding"), []string{"gzip"})
+		// GETs are cacheable: Vary must still name Accept-Encoding.
+		assert.Equal(t, response.Header.Values("Vary"), []string{"Accept-Encoding"})
+	})
+
+	t.Run("streaming", func(t *testing.T) {
+		t.Parallel()
+		var body bytes.Buffer
+		payload, err := proto.Marshal(&pingv1.SumRequest{Number: 1})
+		assert.Nil(t, err)
+		body.WriteByte(0) // uncompressed envelope
+		body.Write(binary.BigEndian.AppendUint32(nil, uint32(len(payload))))
+		body.Write(payload)
+
+		request, err := http.NewRequestWithContext(
+			t.Context(),
+			http.MethodPost,
+			server.URL()+pingv1connect.PingServiceSumProcedure,
+			&body,
+		)
+		assert.Nil(t, err)
+		request.Header.Set("Content-Type", "application/connect+proto")
+		request.Header["Connect-Accept-Encoding"] = splitAccept
+		response, err := httpClient.Do(request)
+		assert.Nil(t, err)
+		t.Cleanup(func() { assert.Nil(t, response.Body.Close()) })
+		assert.Equal(t, response.StatusCode, http.StatusOK)
+		assert.Equal(t, response.Header.Values("Connect-Content-Encoding"), []string{"gzip"})
+	})
+
+	t.Run("compressed_request_is_echoed", func(t *testing.T) {
+		// A compressed request dictates the response encoding regardless of
+		// how the accepted encodings are split across header lines.
+		t.Parallel()
+		var compressed bytes.Buffer
+		gzipWriter := gzip.NewWriter(&compressed)
+		_, err := gzipWriter.Write(pingPayload(t))
+		assert.Nil(t, err)
+		assert.Nil(t, gzipWriter.Close())
+
+		request, err := http.NewRequestWithContext(
+			t.Context(),
+			http.MethodPost,
+			server.URL()+pingv1connect.PingServicePingProcedure,
+			bytes.NewReader(compressed.Bytes()),
+		)
+		assert.Nil(t, err)
+		request.Header.Set("Content-Type", "application/proto")
+		request.Header.Set("Content-Encoding", "gzip")
+		request.Header["Accept-Encoding"] = []string{"deflate", "br"}
+		response, err := httpClient.Do(request)
+		assert.Nil(t, err)
+		t.Cleanup(func() { assert.Nil(t, response.Body.Close()) })
+		assert.Equal(t, response.StatusCode, http.StatusOK)
+		assert.Equal(t, response.Header.Values("Content-Encoding"), []string{"gzip"})
+	})
+
+	t.Run("unknown_request_encoding", func(t *testing.T) {
+		// Splitting Accept-Encoding must not change how an unknown request
+		// encoding is reported.
+		t.Parallel()
+		request, err := http.NewRequestWithContext(
+			t.Context(),
+			http.MethodPost,
+			server.URL()+pingv1connect.PingServicePingProcedure,
+			bytes.NewReader(pingPayload(t)),
+		)
+		assert.Nil(t, err)
+		request.Header.Set("Content-Type", "application/proto")
+		request.Header.Set("Content-Encoding", "zstd")
+		request.Header["Accept-Encoding"] = splitAccept
+		response, err := httpClient.Do(request)
+		assert.Nil(t, err)
+		t.Cleanup(func() { assert.Nil(t, response.Body.Close()) })
+		assert.Equal(t, response.StatusCode, http.StatusNotImplemented)
+		assert.Equal(t, response.Header.Values("Accept-Encoding"), []string{"gzip,deflate"})
+	})
+}
+
 func TestClientWithoutGzipSupport(t *testing.T) {
 	// See https://github.com/connectrpc/connect-go/pull/349 for why we want to
 	// support this. TL;DR is that Microsoft's dapr sidecar can't handle

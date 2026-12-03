@@ -17,6 +17,7 @@ package connecthttp
 import (
 	"iter"
 	"net/http"
+	"strings"
 
 	"connectrpc.com/connect/v2"
 )
@@ -83,6 +84,20 @@ func getHeaderCanonicalValid(h http.Header, key string) (string, bool) {
 		return "", ok
 	}
 	return v[0], ok
+}
+
+// getHeaderValuesCanonical joins every value stored under the given (already
+// canonical) key with commas. Per RFC 9110, section 5.2, multiple header
+// field lines with the same field name are equivalent to a single line whose
+// field values are combined in order, separated by commas. For field values
+// that are themselves comma-separated lists - such as the Accept-Encoding and
+// Connect-Accept-Encoding headers - reading only the first line therefore
+// drops encodings the client advertised on subsequent lines.
+func getHeaderValuesCanonical(h http.Header, key string) string {
+	if h == nil {
+		return ""
+	}
+	return strings.Join(h[key], ",")
 }
 
 // setUserAgentIfAbsent sets the User-Agent header to the given value, but

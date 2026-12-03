@@ -98,6 +98,56 @@ func Test_getHeaderCanonical(t *testing.T) {
 	}
 }
 
+func Test_getHeaderValuesCanonical(t *testing.T) {
+	t.Parallel()
+	header := http.Header{
+		"Single":  []string{"gzip"},
+		"Multi":   []string{"br", "gzip,zstd"},
+		"Empty":   []string{""},
+		"NilVals": nil,
+	}
+	data := []struct {
+		name     string
+		key      string
+		expected string
+	}{
+		{
+			name:     "single line",
+			key:      "Single",
+			expected: "gzip",
+		},
+		{
+			// RFC 9110 section 5.2: multiple header lines are combined in
+			// order, separated by commas.
+			name:     "multiple lines merged in order",
+			key:      "Multi",
+			expected: "br,gzip,zstd",
+		},
+		{
+			name:     "present but empty",
+			key:      "Empty",
+			expected: "",
+		},
+		{
+			name:     "missing",
+			key:      "Missing",
+			expected: "",
+		},
+		{
+			name:     "nil values",
+			key:      "NilVals",
+			expected: "",
+		},
+	}
+	for _, d := range data {
+		t.Run(d.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, getHeaderValuesCanonical(header, d.key), d.expected)
+		})
+	}
+	assert.Equal(t, getHeaderValuesCanonical(nil, "Multi"), "")
+}
+
 func TestFromHTTPHeaderSkipsEmptyValues(t *testing.T) {
 	t.Parallel()
 	var header connect.Header

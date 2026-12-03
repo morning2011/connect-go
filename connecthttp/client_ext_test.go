@@ -268,6 +268,219 @@ func TestClientStreamCloseBeforeResponseHeaders(t *testing.T) {
 	}
 }
 
+// stuckBody passes reads through until Arm is called, then blocks Read until
+// Close. It models a transport whose response body Read does not observe
+// request-context cancellation, proving that a canceled Receive is released by
+// the duplex call closing the body rather than by the transport itself.
+type stuckBody struct {
+	io.ReadCloser
+
+	armOnce     sync.Once
+	startedOnce sync.Once
+	armed       chan struct{}
+	started     chan struct{} // closed the first time an armed Read begins
+	closed      chan struct{}
+	closeMu     sync.Mutex
+
+	// readReturned is closed when an armed blocked Read finally returns after
+	// Close, so tests can assert the read goroutine does not leak.
+	readReturned     chan struct{}
+	readReturnedOnce sync.Once
+
+	// cancel cancels the call context. Set by the test once it creates the
+	// context, so assertCancelUnblocks can trigger the cancellation.
+	cancel context.CancelFunc
+}
+
+func newStuckBody(body io.ReadCloser) *stuckBody {
+	return &stuckBody{
+		ReadCloser:   body,
+		armed:        make(chan struct{}),
+		started:      make(chan struct{}),
+		closed:       make(chan struct{}),
+		readReturned: make(chan struct{}),
+	}
+}
+
+// Arm makes subsequent Read calls block until Close.
+func (b *stuckBody) Arm() {
+	b.armOnce.Do(func() { close(b.armed) })
+}
+
+func (b *stuckBody) Read(data []byte) (int, error) {
+	select {
+	case <-b.armed:
+	default:
+		return b.ReadCloser.Read(data) // not armed yet: pass through
+	}
+	b.startedOnce.Do(func() { close(b.started) })
+	// Armed reads ignore context and only unblock when the body is closed.
+	<-b.closed
+	b.readReturnedOnce.Do(func() { close(b.readReturned) })
+	return 0, errors.New("stuckBody: read after close")
+}
+
+func (b *stuckBody) Close() error {
+	b.closeMu.Lock()
+	defer b.closeMu.Unlock()
+	select {
+	case <-b.closed:
+	default:
+		close(b.closed)
+	}
+	return b.ReadCloser.Close()
+}
+
+// TestClientReceiveCancelUnblocksRead is a regression test for a Receive
+// blocked inside the underlying response body Read. When the caller cancels
+// the context, Receive must return a CodeCanceled error promptly even if the
+// transport's Read never observes the cancellation. All three wire protocols
+// read through the same duplex HTTP call, so each must map the cancellation to
+// CodeCanceled. It covers both server-streaming and bidi streams.
+func TestClientReceiveCancelUnblocksRead(t *testing.T) {
+	t.Parallel()
+	const firstNumber int64 = 42
+	pingServer := &pluggablePingServer{
+		countUp: func(ctx context.Context, _ *pingv1.CountUpRequest, stream pingv1connect.PingServiceCountUpServerStream) error {
+			// Send one message so the client has an established response and a
+			// follow-up Receive has to block on the body.
+			if err := stream.Send(&pingv1.CountUpResponse{Number: firstNumber}); err != nil {
+				return err
+			}
+			<-ctx.Done()
+			return ctx.Err()
+		},
+		cumSum: func(ctx context.Context, stream pingv1connect.PingServiceCumSumServerStream) error {
+			if err := stream.Send(&pingv1.CumSumResponse{Sum: firstNumber}); err != nil {
+				return err
+			}
+			<-ctx.Done()
+			return ctx.Err()
+		},
+	}
+	srv := connect.NewServer()
+	pingv1connect.RegisterPingServiceHandler(srv, pingServer)
+	mux := http.NewServeMux()
+	connecthttp.Mount(mux, srv)
+	server := memhttptest.NewServer(t, mux)
+
+	protocols := map[string][]connecthttp.Option{
+		connect.ProtocolNameConnect: nil,
+		connect.ProtocolNameGRPC:    {connecthttp.WithGRPC()},
+		connect.ProtocolNameGRPCWeb: {connecthttp.WithGRPCWeb()},
+	}
+	// assertCancelUnblocks drives the shared scenario: the caller cancels ctx
+	// while receive is blocked inside a body Read that ignores context and only
+	// unblocks on Close. It asserts Receive returns CodeCanceled, the body is
+	// closed, and the blocked read goroutine returns.
+	assertCancelUnblocks := func(t *testing.T, stuck *stuckBody, receive func() error) {
+		t.Helper()
+		// From now on, body reads block until Close, so the next Receive is
+		// stuck inside a Read that ignores context cancellation.
+		stuck.Arm()
+		receiveDone := make(chan error, 1)
+		go func() {
+			receiveDone <- receive()
+		}()
+		<-stuck.started
+		stuck.cancel()
+		select {
+		case receiveErr := <-receiveDone:
+			assert.Equal(t, connect.CodeOf(receiveErr), connect.CodeCanceled)
+		case <-time.After(5 * time.Second):
+			t.Fatal("Receive did not unblock after context cancellation")
+		}
+		// The body must have been closed to release the blocked read.
+		select {
+		case <-stuck.closed:
+		case <-time.After(5 * time.Second):
+			t.Fatal("response body was not closed after cancellation")
+		}
+		// The goroutine running the blocked body Read must return rather than
+		// outlive the canceled call.
+		select {
+		case <-stuck.readReturned:
+		case <-time.After(5 * time.Second):
+			t.Fatal("blocked read goroutine leaked after body close")
+		}
+	}
+	for name, opts := range protocols {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			newHTTPClient := func() (connecthttp.HTTPClient, *stuckBody) {
+				// Construct the wrapper eagerly so the test can Arm and wait on
+				// it before the HTTP request has populated the inner body.
+				stuck := newStuckBody(nil)
+				httpClient := httpClientFunc(func(req *http.Request) (*http.Response, error) {
+					res, err := server.Client().Do(req)
+					if err != nil {
+						return nil, err
+					}
+					stuck.ReadCloser = res.Body
+					res.Body = stuck
+					return res, nil
+				})
+				return httpClient, stuck
+			}
+			t.Run("server_stream", func(t *testing.T) {
+				t.Parallel()
+				httpClient, stuck := newHTTPClient()
+				client := pingv1connect.NewPingServiceClient(connect.NewClient(
+					connecthttp.NewTransport(httpClient, server.URL(), opts...),
+				))
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				stuck.cancel = cancel
+				stream, err := client.CountUp(ctx, &pingv1.CountUpRequest{Number: 1})
+				if !assert.Nil(t, err) {
+					return
+				}
+				// The first message reads through; its data must survive the
+				// later cancellation.
+				first, err := stream.Receive()
+				if !assert.Nil(t, err) {
+					return
+				}
+				assert.Equal(t, first.GetNumber(), firstNumber)
+				assertCancelUnblocks(t, stuck, func() error {
+					_, receiveErr := stream.Receive()
+					return receiveErr
+				})
+				assert.Nil(t, stream.Close())
+			})
+			t.Run("bidi", func(t *testing.T) {
+				t.Parallel()
+				httpClient, stuck := newHTTPClient()
+				client := pingv1connect.NewPingServiceClient(connect.NewClient(
+					connecthttp.NewTransport(httpClient, server.URL(), opts...),
+				))
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				stuck.cancel = cancel
+				stream, err := client.CumSum(ctx)
+				if !assert.Nil(t, err) {
+					return
+				}
+				// Send a message to establish the bidi stream and flush the
+				// request so the server can reply.
+				if !assert.Nil(t, stream.Send(&pingv1.CumSumRequest{Number: 1})) {
+					return
+				}
+				first, err := stream.Receive()
+				if !assert.Nil(t, err) {
+					return
+				}
+				assert.Equal(t, first.GetSum(), firstNumber)
+				assertCancelUnblocks(t, stuck, func() error {
+					_, receiveErr := stream.Receive()
+					return receiveErr
+				})
+				assert.Nil(t, stream.Close())
+			})
+		})
+	}
+}
+
 func TestClientStreamCloseUnusedDoesNotDispatch(t *testing.T) {
 	t.Parallel()
 	var calls atomic.Int32

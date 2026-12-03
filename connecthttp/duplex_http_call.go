@@ -56,6 +56,19 @@ type duplexHTTPCall struct {
 	responseReady chan struct{}
 	response      *http.Response
 	responseErr   error
+
+	// closeMu guards bodyClosed. A Read may close the response body to unblock
+	// itself after the context is canceled while CloseRead is running
+	// concurrently, so the close must be idempotent between the two.
+	closeMu sync.Mutex
+	// bodyClosed makes closing the response body idempotent between a
+	// cancellation-driven close and CloseRead.
+	bodyClosed bool
+	// readBuf is the scratch buffer for an in-flight Read. Reads are never
+	// concurrent, so one buffer per call is enough; it grows to the largest read
+	// and keeps the goroutine's writes off the caller's buffer after
+	// cancellation.
+	readBuf []byte
 }
 
 func newDuplexHTTPCall(
@@ -247,25 +260,81 @@ func (d *duplexHTTPCall) SetMethod(method string) {
 	d.request.Method = method
 }
 
+// readResult is the outcome of the goroutine running the underlying response
+// body Read.
+type readResult struct {
+	bytesRead int
+	err       error
+}
+
 // Read from the response body. Returns the first error passed to SetError.
 func (d *duplexHTTPCall) Read(data []byte) (int, error) {
 	// First, we wait until we've gotten the response headers and established the
 	// server-to-client side of the stream.
-	if _, err := d.blockUntilResponseReady(); err != nil {
-		// The stream is already closed or corrupted.
+	response, err := d.blockUntilResponseReady()
+	if err != nil && response == nil {
+		// The stream is already closed or corrupted, and no response body was
+		// ever received.
 		return 0, err
 	}
 	// Before we read, check if the context has been canceled.
 	if err := d.ctx.Err(); err != nil {
 		return 0, wrapIfContextError(err)
 	}
-	bytesRead, err := d.response.Body.Read(data)
-	if err != nil && !errors.Is(err, io.EOF) {
-		err = wrapIfContextDone(d.ctx, err)
-		err = wrapIfRSTError(d.ctx, err)
-		err = wrapIfClientTransportError(err)
+	// Run the underlying read in a goroutine so a context cancellation unblocks
+	// Receive even when the transport's body Read does not observe the request
+	// context (custom HTTPClient implementations, and some HTTP/1.x paths). The
+	// goroutine fills a buffer the duplex call owns; its bytes are copied into
+	// data only when the read wins the race, so cancellation can never race
+	// with the caller reusing data. The buffer is reused across Reads, which are
+	// never concurrent.
+	buf := d.getReadBuffer(len(data))
+	result := make(chan readResult, 1)
+	go func() {
+		n, readErr := response.Body.Read(buf)
+		result <- readResult{bytesRead: n, err: readErr}
+	}()
+	select {
+	case <-d.ctx.Done():
+		// Closing the body unblocks the in-flight Read so its goroutine doesn't
+		// outlive the call. Its result is intentionally discarded: the
+		// cancellation is the outcome the caller asked for.
+		_ = d.closeResponseBody(response)
+		return 0, wrapIfContextError(d.ctx.Err())
+	case res := <-result:
+		copy(data, buf[:res.bytesRead])
+		if res.err != nil && !errors.Is(res.err, io.EOF) {
+			res.err = wrapIfContextDone(d.ctx, res.err)
+			res.err = wrapIfRSTError(d.ctx, res.err)
+			res.err = wrapIfClientTransportError(res.err)
+		}
+		return res.bytesRead, res.err
 	}
-	return bytesRead, err
+}
+
+// getReadBuffer returns a buffer of at least size bytes, reusing the call's
+// scratch buffer when it is large enough.
+func (d *duplexHTTPCall) getReadBuffer(size int) []byte {
+	if cap(d.readBuf) < size {
+		d.readBuf = make([]byte, size)
+	}
+	return d.readBuf[:size]
+}
+
+// closeResponseBody closes the response body at most once and returns the
+// result of the first close. Read closes it to unblock a canceled call and
+// CloseRead closes it during teardown, and the two may race.
+func (d *duplexHTTPCall) closeResponseBody(response *http.Response) error {
+	d.closeMu.Lock()
+	defer d.closeMu.Unlock()
+	if d.bodyClosed || response == nil || response.Body == nil {
+		return nil
+	}
+	d.bodyClosed = true
+	err := response.Body.Close()
+	err = wrapIfContextDone(d.ctx, err)
+	err = wrapIfRSTError(d.ctx, err)
+	return wrapIfClientTransportError(err)
 }
 
 // CloseRead closes the response body. It cancels the request first, so it
@@ -283,10 +352,7 @@ func (d *duplexHTTPCall) CloseRead() error {
 	if response == nil {
 		return nil // No response, so nothing to close.
 	}
-	err := response.Body.Close()
-	err = wrapIfContextDone(d.ctx, err)
-	err = wrapIfRSTError(d.ctx, err)
-	return wrapIfClientTransportError(err)
+	return d.closeResponseBody(response)
 }
 
 // ResponseStatusCode is the response's HTTP status code.
